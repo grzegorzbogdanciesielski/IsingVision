@@ -1,0 +1,253 @@
+################################################ CELL 1
+
+
+print("ISING MODEL - Generation and ViT prediction Demo")
+print("="*70)
+
+import torch
+import torch.nn as nn
+from transformers import ViTForImageClassification, ViTImageProcessor
+import numpy as np
+import matplotlib.pyplot as plt
+import numba
+
+import warnings
+from transformers import logging as transformers_logging
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+transformers_logging.set_verbosity_error()
+
+print("Loading trained ViT model...")
+
+class CustomViTForRegression(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.vit = ViTForImageClassification.from_pretrained(
+            'google/vit-base-patch16-224',
+            num_labels=1,
+            ignore_mismatched_sizes=True
+        ).vit
+     
+        self.classifier = nn.Sequential(
+            nn.Linear(768, 512), nn.GELU(), nn.Dropout(0.2),
+            nn.Linear(512, 256), nn.GELU(), nn.Dropout(0.2),
+            nn.Linear(256, 128), nn.GELU(), nn.Dropout(0.1),
+            nn.Linear(128, 1)
+        )
+    
+    def forward(self, pixel_values):
+        outputs = self.vit(pixel_values)
+        sequence_output = outputs.last_hidden_state
+        cls_token = sequence_output[:, 0]
+        logits = self.classifier(cls_token)
+        return logits
+
+model = CustomViTForRegression()
+model.load_state_dict(torch.load('best_ising_vit.pth', map_location='cpu'))
+processor = ViTImageProcessor.from_pretrained('google/vit-base-patch16-224')
+model.eval()
+print("----Model loaded successfully----")
+
+print("Setting up Ising model generator...")
+
+class PhysicsIsingGenerator:
+    """Ising model generator"""
+    
+    def __init__(self, L=224, J=1.0, kb=1.0):
+        self.L = L
+        self.J = J
+        self.kb = kb
+        
+    @staticmethod
+    @numba.njit
+    def energy_total(spins):
+        """Compute total energy"""
+        N = spins.shape[0]
+        E = 0.0
+        for i in range(N):
+            for j in range(N):
+                s = spins[i, j]
+                E -= s * (spins[(i+1) % N, j] + spins[i, (j+1) % N])
+        return E
+    
+    @staticmethod
+    @numba.njit
+    def metropolis_sweep(spins, beta, energy, magnetization):
+        N = spins.shape[0]
+        for _ in range(N * N):
+            x = np.random.randint(0, N)
+            y = np.random.randint(0, N)
+            s = spins[x, y]
+            
+            left = spins[x, (y-1) % N]
+            right = spins[x, (y+1) % N]
+            up = spins[(x-1) % N, y]
+            down = spins[(x+1) % N, y]
+            nb_sum = left + right + up + down
+            
+            dE = 2.0 * s * nb_sum
+            
+            if dE <= 0.0 or np.random.random() < np.exp(-beta * dE):
+                spins[x, y] = -s
+                energy += dE
+                magnetization += -2 * s
+                
+        return spins, energy, magnetization
+    
+    def compute_physics_observables(self, spins):
+        """Compute basic physics observables"""
+        N = self.L * self.L
+        
+        magnetization = np.abs(np.sum(spins)) / N
+        energy = self.energy_total(spins) / N
+        
+        return {
+            'magnetization': magnetization,
+            'energy_per_spin': energy
+        }
+    
+    def equilibrate(self, spins, T, n_sweeps_equil):
+        beta = 1.0 / (self.kb * T) if T > 0 else float('inf')
+        energy = self.energy_total(spins)
+        magnetization = np.sum(spins)
+        
+        for sweep in range(n_sweeps_equil):
+            spins, energy, magnetization = self.metropolis_sweep(
+                spins, beta, energy, magnetization
+            )
+        
+        return spins
+    
+    def generate_single_configuration(self, T, n_sweeps_equil=600, n_sweeps_production=20):
+        """Generate a Ising configuration with physics analysis"""
+        spins = np.random.choice([-1, 1], size=(self.L, self.L))
+    
+        spins = self.equilibrate(spins, T, n_sweeps_equil)
+        
+        beta = 1.0 / (self.kb * T) if T > 0 else float('inf')
+        energy = self.energy_total(spins)
+        magnetization = np.sum(spins)
+        
+        for sweep in range(n_sweeps_production):
+            spins, energy, magnetization = self.metropolis_sweep(
+                spins, beta, energy, magnetization
+            )
+        
+        physics_data = self.compute_physics_observables(spins)
+        
+        return spins, physics_data
+
+def predict_temperature_demo(spin_configuration):
+    image = ((spin_configuration + 1) * 127.5).astype(np.uint8)
+    image = np.stack([image] * 3, axis=-1)
+    inputs = processor(image, return_tensors="pt")
+    with torch.no_grad():
+        predicted_temp = model(inputs['pixel_values']).item()
+    return predicted_temp
+
+print("----Generator loaded successfully----\n")
+
+
+################################################ CELL 2
+
+def run_physics_exploration_demo():
+    print("\n")
+    print("Visualize Ising model system, predict the temperature")
+    print("using Visual Transformer and calculate physical values.")
+    print("Temperature range: 1.0 (more ordered state) to")
+    print("3.5 (more disordered state) \n")
+    print("Critical temperature: T_c ≈ 2.269")
+    print("=" * 70)
+    
+    generator = PhysicsIsingGenerator(L=224)
+    
+    while True:
+        try:
+            user_temp = float(input("\nEnter temperature value between 1.0 and 3.5 (0 to exit): "))
+            
+            if user_temp == 0:
+                print("\n----Program ended----")
+                break
+                
+            if user_temp < 1.0 or user_temp > 3.5:
+                print("----Wrong value, enter value between 1.0 and 3.5----")
+                continue
+                
+            print(f"\nGenerating and analyzing system at T = {user_temp:.3f}...")
+            
+            spins, physics_data = generator.generate_single_configuration(user_temp, n_sweeps_equil=600, n_sweeps_production=20)
+            true_temp = user_temp
+            
+            print("ViT temperature prediction...\n")
+            predicted_temp = predict_temperature_demo(spins)
+            error = abs(predicted_temp - true_temp)
+            error_percent = 100*error/true_temp
+          
+            fig = plt.figure(figsize=(16, 10))
+
+            ax1 = plt.subplot2grid((2, 2), (0, 0), rowspan=2)
+            im = ax1.imshow(spins, cmap='coolwarm', vmin=-1, vmax=1)
+            ax1.set_title(f'Spin Configuration\nT = {true_temp:.3f}', fontsize=18, fontweight='bold')
+            ax1.axis('off')
+            plt.colorbar(im, ax=ax1, label='Spin', shrink=0.8)
+            
+            ax2 = plt.subplot2grid((2, 2), (0, 1))
+            ax2.axis('off')
+            
+            physics_text = [
+                'PHYSICS OBSERVABLES:',
+                f'Average Magnetization: {physics_data["magnetization"]:.3f}',
+                f'Energy/Spin: {physics_data["energy_per_spin"]:.3f}'
+            ]
+            
+            for i, text in enumerate(physics_text):
+                color = 'blue' if i == 0 else 'black'
+                weight = 'bold'
+                fontsize = 24 if i == 0 else 18
+                ax2.text(0.1, 0.7 - i*0.2, text, transform=ax2.transAxes, 
+                        fontsize=fontsize, color=color, fontweight=weight, 
+                        verticalalignment='top', fontfamily='sans-serif')
+            
+            ax3 = plt.subplot2grid((2, 2), (1, 1))
+            ax3.axis('off')
+            
+            prediction_text = [
+                'ViT PREDICTION:',
+                f'True T: {true_temp:.3f}',
+                f'Predicted T: {predicted_temp:.3f}',
+                f'Error: {error:.3f} ({error_percent:.2f}%)',
+                '',
+                'PHASE:',
+                f'{"More Ordered" if true_temp < 2.1 else "Near Critical" if true_temp <= 2.4 else "More Disordered"}'
+            ]
+            
+            for i, text in enumerate(prediction_text):
+                color = 'green' if i == 0 else "red" if i == 5 else 'black'
+                weight = 'bold'
+                fontsize = 24 if i in [0, 5] else 18 
+                ax3.text(0.1, 1.0 - i*0.1, text, transform=ax3.transAxes, 
+                        fontsize=fontsize, color=color, fontweight=weight, 
+                        verticalalignment='top', fontfamily='sans-serif')
+            
+            plt.tight_layout()
+            plt.show()
+            
+            print(f"\nSummary for T = {true_temp:.3f}:")
+            print("=" * 70)
+            print(f"   Absolute Average Magnetization:    {physics_data['magnetization']:.3f} (1 = fully ordered, 0 = disordered)")
+            print(f"   Energy/Spin:                      {physics_data['energy_per_spin']:.3f}")
+            print(f"   ViT Prediction:                    {predicted_temp:.3f} (Error: {error:.3f} ({error_percent:.2f}%))")
+            
+            continue_demo = input("\nExplore another temperature? (y/n): ").lower().strip()
+            if continue_demo not in ['y', 'yes']:
+                print("\n----Demo ended----")
+                break
+                
+        except ValueError:
+            print("----Please enter a valid number----")
+        except Exception as e:
+            print(f"Error: {e}")
+
+print("----Starting demo----")
+run_physics_exploration_demo()
+
